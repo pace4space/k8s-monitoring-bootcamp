@@ -1,0 +1,194 @@
+# demo-crm-prometheusrule.yaml
+#
+# PrometheusRule CRD — defines alerting rules as Kubernetes objects (GitOps-friendly).
+#
+# How this works:
+#   1. kubectl apply -f demo-crm-prometheusrule.yaml
+#   2. Prometheus Operator detects the CRD and loads rules into Prometheus
+#   3. Prometheus evaluates the rules on every 'interval' tick
+#   4. When an alert expression is true for the 'for' duration, it fires to Alertmanager
+#
+# Verify rules are loaded:
+#   Prometheus UI → Status → Rules → look for "demo-crm.rules" group
+#   kubectl get prometheusrule -n monitoring
+#
+# Verify alerts:
+#   Prometheus UI → Alerts → shows Inactive / Pending / Firing state for each alert
+#
+# PREREQUISITE: demo-crm must expose /metrics (see ServiceMonitor + Phase 3).
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: demo-crm-alerts
+  # Must be in the same namespace as Prometheus, or in a namespace matched by
+  # Prometheus.spec.ruleNamespaceSelector (set to {} in kube-prometheus-stack-values.yaml).
+  namespace: monitoring
+  labels:
+    # Must match Prometheus.spec.ruleSelector.
+    # With ruleSelector: {} in values.yaml, any label is fine — but be explicit.
+    release: kube-prometheus-stack
+    # Optional: used for filtering rules by team in Prometheus UI
+    team: platform
+
+spec:
+  groups:
+    - name: demo-crm.rules
+      # How often Prometheus evaluates these rules.
+      # Should be <= your scrape interval (30s) for meaningful results.
+      interval: 30s
+      rules:
+
+        # ════════════════════════════════════════════════════════════════════
+        # Alert 1: High HTTP Error Rate
+        # ════════════════════════════════════════════════════════════════════
+        #
+        # PromQL pattern taught: rate() on a counter, division for ratio, regex matcher
+        #
+        # Expression breakdown:
+        #   rate(http_requests_total{..., status=~"5.."}[5m])  → 5xx req/sec
+        #   /
+        #   rate(http_requests_total{...}[5m])                  → total req/sec
+        #   > 0.05                                              → threshold: 5%
+        #
+        # Why sum()? demo-crm has multiple replicas. Without sum(), you get one
+        # alert per replica instead of one alert for the service as a whole.
+        - alert: DemoCrmHighErrorRate
+          expr: |
+            (
+              sum(rate(http_requests_total{job="demo-crm", status=~"5.."}[5m]))
+              /
+              sum(rate(http_requests_total{job="demo-crm"}[5m]))
+            ) > 0.05
+          # 'for' prevents flapping: the condition must be true for 2 continuous minutes
+          # before the alert fires. Without 'for', a 1-second spike triggers a page.
+          # Alert states: Inactive → (condition becomes true) → Pending → (2min passes) → Firing
+          for: 2m
+          labels:
+            severity: warning
+            team: platform
+            # Labels are used by Alertmanager for routing and inhibition.
+            # Add 'namespace: default' if you route by namespace in AlertmanagerConfig.
+          annotations:
+            # {{ $value }} is the current value of the expression at fire time.
+            # humanizePercentage formats 0.07 as "7.00%".
+            summary: "demo-crm HTTP error rate is above 5%"
+            description: >
+              demo-crm is returning {{ $value | humanizePercentage }} HTTP 5xx errors
+              over the last 5 minutes. Threshold is 5%.
+              Check logs: kubectl logs -l app.kubernetes.io/name=demo-crm -n default --tail=50
+            runbook_url: "https://wiki.example.com/runbooks/demo-crm-errors"
+            # dashboard_url helps on-call engineers jump directly to the relevant panel.
+            dashboard_url: "http://grafana.ic4ec2.hopto.org/d/demo-crm-technical"
+
+        # ════════════════════════════════════════════════════════════════════
+        # Alert 2: High Request Latency (p99)
+        # ════════════════════════════════════════════════════════════════════
+        #
+        # PromQL pattern taught: histogram_quantile(), nested rate() on _bucket, le label
+        #
+        # Expression breakdown:
+        #   rate(http_request_duration_seconds_bucket{...}[5m])   → per-second rate of each bucket counter
+        #   sum(...) by (le)                                       → aggregate across replicas, keep le label
+        #   histogram_quantile(0.99, ...)                          → compute the 99th percentile
+        #   > 2.0                                                  → threshold: 2 seconds
+        #
+        # Why by (le)? histogram_quantile REQUIRES the le label (bucket boundary).
+        # If you forget it, the sum collapses le and the quantile is meaningless.
+        - alert: DemoCrmHighLatency
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum(rate(http_request_duration_seconds_bucket{job="demo-crm"}[5m])) by (le)
+            ) > 2.0
+          # 5 minutes: latency spikes are common during traffic bursts.
+          # We want sustained high latency, not transient spikes.
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "demo-crm p99 latency is above 2 seconds"
+            description: >
+              The 99th percentile request latency for demo-crm is {{ $value | humanizeDuration }}.
+              The slowest 1% of requests are taking over 2 seconds.
+              Check for slow MongoDB queries: kubectl logs -l app.kubernetes.io/name=demo-crm -n default | grep "slow"
+            runbook_url: "https://wiki.example.com/runbooks/demo-crm-latency"
+
+        # ════════════════════════════════════════════════════════════════════
+        # Alert 3: Pod Restart Loop
+        # ════════════════════════════════════════════════════════════════════
+        #
+        # PromQL pattern taught: increase() on a counter, kube-state-metrics metric,
+        #                        pod label regex matcher, 'for: 0m' for immediate firing
+        #
+        # Expression breakdown:
+        #   kube_pod_container_status_restarts_total  → from kube-state-metrics (not the app)
+        #   increase(...[1h])                          → how many restarts in the last hour
+        #   > 3                                        → threshold: more than 3 restarts/hour
+        #
+        # kube_pod_container_status_restarts_total is a counter that increments every time
+        # a container is restarted (OOMKill, crash, liveness probe failure, etc.).
+        - alert: DemoCrmPodRestartingTooOften
+          expr: |
+            increase(
+              kube_pod_container_status_restarts_total{
+                namespace="default",
+                pod=~"demo-crm-.*"
+              }[1h]
+            ) > 3
+          # for: 0m means fire IMMEDIATELY when the condition is true.
+          # Pod restarts are always significant — no grace period needed.
+          for: 0m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            # {{ $labels.pod }} and {{ $labels.container }} reference the labels
+            # on the firing series — gives the exact pod name in the notification.
+            summary: "demo-crm pod {{ $labels.pod }} is crash-looping"
+            description: >
+              Pod {{ $labels.pod }} (container: {{ $labels.container }}) has restarted
+              {{ $value | humanize }} times in the last hour.
+              Diagnose:
+                kubectl describe pod {{ $labels.pod }} -n default
+                kubectl logs {{ $labels.pod }} -n default --previous
+            runbook_url: "https://wiki.example.com/runbooks/demo-crm-restarts"
+
+        # ════════════════════════════════════════════════════════════════════
+        # Recording Rule (Bonus): Pre-compute the error rate ratio
+        # ════════════════════════════════════════════════════════════════════
+        #
+        # Recording rules store the result of a PromQL expression as a new metric.
+        # Use them when:
+        #   - The same expensive query is used in multiple dashboard panels
+        #   - You want to reduce dashboard query load on Prometheus
+        #   - You need sub-minute granularity for an aggregated metric
+        #
+        # Naming convention for recording rules:
+        #   level:metric:operations
+        #   job:http_errors_rate5m → "job-level http error rate over 5m"
+        - record: job:demo_crm_http_errors:rate5m
+          expr: |
+            sum(rate(http_requests_total{job="demo-crm", status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{job="demo-crm"}[5m]))
+          labels:
+            job: demo-crm
+
+# ─── Alert Lifecycle Reference ────────────────────────────────────────────────
+#
+#  Inactive → expression evaluates to false (or no data)
+#  Pending  → expression is true, but 'for' duration hasn't elapsed yet
+#  Firing   → expression has been true for the full 'for' duration
+#             → alert is sent to Alertmanager
+#  Resolved → expression returns to false → sent to Alertmanager as resolved
+#
+# To test without waiting for real traffic:
+#   # Force the error rate alert by temporarily lowering the threshold:
+#   # Edit the expr to > 0.0001 and re-apply. Any traffic will trigger it.
+#
+# To simulate a crash loop (triggers Alert 3):
+#   kubectl set resources deployment demo-crm -n default --limits=memory=1Mi
+#   # This causes OOMKill → restarts. Restore with:
+#   kubectl set resources deployment demo-crm -n default --limits=memory=256Mi

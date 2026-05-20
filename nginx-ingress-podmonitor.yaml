@@ -1,0 +1,24 @@
+# nginx-ingress-podmonitor.yaml
+#
+# PodMonitor instead of ServiceMonitor because port 9113 (metrics) is on the pod
+# but NOT exposed in the nginx-ingress Service (which only has 80/443).
+# PodMonitor scrapes pods directly — no Service required.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: nginx-ingress
+  namespace: kube-prometheus-stack
+  labels:
+    release: kube-prometheus-stack   # must match serviceMonitorSelector (same label used for PodMonitors)
+spec:
+  namespaceSelector:
+    matchNames:
+      - nginx-ingress
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nginx-ingress
+  podMetricsEndpoints:
+    - port: prometheus          # named port on the pod (containerPort name: "prometheus")
+      path: /metrics
+      interval: 30s

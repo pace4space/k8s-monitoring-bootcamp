@@ -1,0 +1,68 @@
+# juice-shop-servicemonitor.yaml
+#
+# ServiceMonitor CRD — tells Prometheus to scrape OWASP Juice Shop's metrics endpoint.
+#
+# Juice Shop exposes Prometheus-format metrics at /metrics out of the box (no configuration needed).
+# Metrics include: juiceshop_*, http_requests_count, process_cpu_*, nodejs_*, file_uploads_*
+#
+# Apply:
+#   kubectl apply -f juice-shop-servicemonitor.yaml
+#
+# Verify:
+#   kubectl get servicemonitor juice-shop -n monitoring
+#   → Prometheus UI → Status → Targets → look for "juice-shop" job (State: UP)
+#
+# Key facts from the Helm chart:
+#   Service port name:  http
+#   Service port:       3000
+#   Pod selector:       app.kubernetes.io/name=juice-shop, app.kubernetes.io/instance=juice-shop
+
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: juice-shop
+  # ServiceMonitor lives in the kube-prometheus-stack namespace (where Prometheus Operator runs).
+  # The kube-prometheus-stack-values.yaml sets serviceMonitorNamespaceSelector: {}
+  # so Prometheus will find this even though it targets services in 'default'.
+  namespace: kube-prometheus-stack
+  labels:
+    # Must match Prometheus CR's serviceMonitorSelector.
+    # kube-prometheus-stack-values.yaml sets serviceMonitorSelector: {}
+    # so any label is fine — but being explicit aids debugging.
+    release: kube-prometheus-stack
+
+spec:
+  # Which namespaces to look for Services in.
+  # juice-shop is installed in 'default' (see juice-shop-values.yaml).
+  namespaceSelector:
+    matchNames:
+      - default
+
+  # Select the juice-shop Service by its Helm-generated label.
+  # Verify with: kubectl get svc juice-shop -n default --show-labels
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: juice-shop
+
+  endpoints:
+    - # Named port from the Service spec (matches Service.spec.ports[0].name: "http")
+      port: http
+
+      # Juice Shop exposes standard Prometheus text-format metrics here.
+      # No additional configuration needed — it works out of the box.
+      path: /metrics
+
+      # Scrape every 30 seconds. Juice Shop is lightweight so this is fine.
+      interval: 30s
+      scrapeTimeout: 10s
+
+      # Add a static label to all juice-shop metrics for easy filtering.
+      relabelings:
+        - targetLabel: app
+          replacement: juice-shop
+
+      # Drop Go runtime metrics if cardinality is a concern:
+      # metricRelabelings:
+      #   - sourceLabels: [__name__]
+      #     regex: 'go_.*'
+      #     action: drop

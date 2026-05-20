@@ -1,0 +1,259 @@
+# kube-prometheus-stack-values.yaml
+#
+# Helm chart:  prometheus-community/kube-prometheus-stack
+#
+# Install command:
+#   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+#   helm repo update
+#   helm install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+#     -n monitoring --create-namespace \
+#     -f kube-prometheus-stack-values.yaml
+#
+# Upgrade command:
+#   helm upgrade kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+#     -n monitoring -f kube-prometheus-stack-values.yaml
+#
+# What this chart installs:
+#   - Prometheus Operator (watches CRDs, generates scrape configs)
+#   - Prometheus (time-series DB + PromQL engine)
+#   - Alertmanager (deduplication, routing, silencing)
+#   - Grafana (dashboards + unified alerting UI)
+#   - kube-state-metrics (kube_* metrics about k8s objects)
+#   - node-exporter DaemonSet (node_* metrics about OS/hardware)
+#   - Default PrometheusRules (30+ pre-built alerts)
+
+# ─── PROMETHEUS ───────────────────────────────────────────────────────────────
+prometheus:
+  prometheusSpec:
+    # How long to keep data in the TSDB.
+    # Default is 10d. 15d balances storage cost vs. history for dashboards.
+    # Longer retention requires more disk. For long-term storage, add Thanos.
+    retention: 15d
+
+    # Without storageSpec, Prometheus uses an emptyDir volume.
+    # Data is lost if the pod is evicted or the node is replaced.
+    # A PVC persists data across pod restarts and node rescheduling.
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          # GKE standard SSD-backed ReadWriteOnce storage class.
+          # 'standard' is HDD (cheaper but slower). 'premium-rwo' is faster NVMe.
+          storageClassName: standard-rwo
+          resources:
+            requests:
+              # 10Gi covers ~30 days of typical kube-prometheus data at low cluster scale.
+              # Estimate: ~1Gi per day for a 3-node cluster with default exporters.
+              storage: 10Gi
+
+    # ── ServiceMonitor discovery scope ──────────────────────────────────────
+    # By default Prometheus ONLY watches ServiceMonitors in its own namespace (monitoring).
+    # Setting {} (empty selector) means "match ALL ServiceMonitors in ALL namespaces."
+    # This is required to discover demo-crm, which lives in the 'default' namespace.
+    #
+    # IMPORTANT: If you set this to a specific selector, your ServiceMonitor must
+    # have a matching label (e.g., release: kube-prometheus-stack).
+    serviceMonitorNamespaceSelector: {}
+    serviceMonitorSelector: {}
+
+    # Same pattern for PrometheusRules — allow rules from any namespace.
+    ruleNamespaceSelector: {}
+    ruleSelector: {}
+
+    # Same for PodMonitors.
+    podMonitorNamespaceSelector: {}
+    podMonitorSelector: {}
+
+    # Same for Probes (blackbox-style checks).
+    probeNamespaceSelector: {}
+    probeSelector: {}
+
+    # Resource limits for the Prometheus pod.
+    # These are appropriate for a 3-node lab cluster.
+    # Production clusters with 100s of targets need more memory (TSDB is memory-heavy).
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+
+# ─── ALERTMANAGER ─────────────────────────────────────────────────────────────
+alertmanager:
+  alertmanagerSpec:
+    # Tell Alertmanager to also pick up AlertmanagerConfig objects from all namespaces.
+    # Without this, teams can't manage their own alert routing.
+    alertmanagerConfigNamespaceSelector: {}
+    alertmanagerConfigSelector: {}
+
+  # Alertmanager global configuration.
+  # This is stored as a Kubernetes Secret and mounted into the Alertmanager pod.
+  #
+  # The 'null' receiver silences ALL alerts — safe for a lab environment.
+  # In production, replace 'null' with your Slack/PagerDuty receiver.
+  config:
+    global:
+      resolve_timeout: 5m
+
+    route:
+      # Group alerts by these labels to reduce noise (one notification per group).
+      group_by: ['alertname', 'namespace', 'severity']
+      # Wait this long after the first alert fires to batch more into the same notification.
+      group_wait: 30s
+      # Once a group is firing, wait this long before re-sending if new alerts join.
+      group_interval: 5m
+      # If an alert keeps firing, re-notify after this interval.
+      repeat_interval: 12h
+      # Default receiver — 'null' silences everything.
+      receiver: 'null'
+      routes:
+        # Route critical alerts separately (when you add a real receiver, change this).
+        - matchers:
+            - name: severity
+              value: critical
+              matchType: "="
+          receiver: 'null'        # TODO: change to 'pagerduty' or 'slack-critical'
+        - matchers:
+            - name: severity
+              value: warning
+              matchType: "="
+          receiver: 'null'        # TODO: change to 'slack-warnings'
+
+    receivers:
+      # The 'null' receiver discards all notifications — useful for lab setups.
+      - name: 'null'
+
+      # ── Slack receiver template (commented out) ──────────────────────────
+      # Uncomment and fill in your webhook URL to enable Slack notifications.
+      # Create a Slack webhook at: https://api.slack.com/apps → Incoming Webhooks
+      # - name: 'slack-warnings'
+      #   slack_configs:
+      #     - api_url: '<YOUR_SLACK_WEBHOOK_URL>'
+      #       channel: '#k8s-alerts'
+      #       send_resolved: true
+      #       title: '{{ template "slack.default.title" . }}'
+      #       text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+
+      # ── Email receiver template (commented out) ──────────────────────────
+      # - name: 'email-team'
+      #   email_configs:
+      #     - to: 'team@example.com'
+      #       from: 'prometheus@example.com'
+      #       smarthost: 'smtp.example.com:587'
+      #       auth_username: 'prometheus@example.com'
+      #       auth_password: 'password'
+
+    # Inhibition rules prevent lower-severity alerts from firing when a
+    # higher-severity alert is already active for the same target.
+    inhibit_rules:
+      - source_matchers:
+          - name: severity
+            value: critical
+        target_matchers:
+          - name: severity
+            value: warning
+        equal: ['alertname', 'namespace', 'pod']
+
+# ─── GRAFANA ──────────────────────────────────────────────────────────────────
+grafana:
+  # Change this before any real deployment.
+  # In production: store in a Kubernetes Secret and reference via grafana.adminPasswordSecret.
+  adminPassword: "admin"
+
+  # Grafana Ingress — reuses the nginx-ingress controller from the EFK Logging module.
+  # This gives Grafana a public URL without port-forwarding.
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    annotations:
+      # Increase timeout for Grafana dashboard queries that take longer.
+      nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    hosts:
+      - grafana.ic4ec2.hopto.org
+    # TLS — uncomment when cert-manager is available (it was set up in the EFK module).
+    # tls:
+    #   - hosts:
+    #       - grafana.ic4ec2.hopto.org
+    #     secretName: grafana-tls
+
+  # Grafana persistence — stores dashboards created via the UI across pod restarts.
+  # Without this, manually created dashboards are lost when the pod restarts.
+  # Production note: use GitOps dashboard provisioning instead (then persistence is optional).
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClassName: standard-rwo
+
+  # Pre-configure Prometheus as the default data source via provisioning.
+  # The chart automatically creates this; this block shows the override pattern.
+  # The URL points to the Prometheus service inside the cluster.
+  # datasources block removed — the chart already provisions Prometheus as the default
+  # datasource automatically. Adding a second isDefault:true entry crashes Grafana.
+
+  # Sidecar watches ConfigMaps labeled grafana_dashboard=1 and auto-loads them as dashboards.
+  # This is how kube-prometheus-stack pre-loads its default dashboards.
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+
+  # Resource limits for the Grafana pod.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+# ─── COMPONENT TOGGLES ────────────────────────────────────────────────────────
+# All components are enabled by default. Shown here for teaching awareness.
+# Disable only if you have an external equivalent already running.
+
+kubeStateMetrics:
+  # kube-state-metrics generates kube_* metrics about Kubernetes objects:
+  # kube_pod_status_phase, kube_deployment_status_replicas, kube_node_status_condition, etc.
+  # Required for most Kubernetes alerting rules.
+  enabled: true
+
+nodeExporter:
+  # node-exporter runs as a DaemonSet (one pod per node) and generates node_* metrics:
+  # node_cpu_seconds_total, node_memory_MemAvailable_bytes, node_disk_*, node_network_*, etc.
+  # Required for node-level resource dashboards.
+  enabled: true
+
+prometheusOperator:
+  # The Operator is the brain of the stack — it watches ServiceMonitor/PodMonitor/
+  # PrometheusRule CRDs and translates them into Prometheus configuration.
+  # Never disable this unless running the Operator separately.
+  enabled: true
+
+# ─── DEFAULT ALERTING RULES ───────────────────────────────────────────────────
+# The chart ships with 30+ pre-built alerting rules (KubeAPIDown, NodeMemoryPressure, etc.).
+# Disable individual rule groups if they're too noisy for a lab environment.
+defaultRules:
+  create: true
+  rules:
+    # These are the noisiest in a lab — disable if they fire constantly:
+    alertmanager: true
+    etcd: false          # etcd metrics often not exposed on GKE (managed control plane)
+    configReloaders: true
+    general: true
+    k8s: true
+    kubeApiserverAvailability: true
+    kubeApiserverBurnrate: true
+    kubeApiserverHistogram: true
+    kubeApiserverSlos: true
+    kubeControllerManager: false  # GKE: managed control plane, metrics not exposed
+    kubelet: true
+    kubeProxy: false              # GKE: not exposed
+    kubeSchedulerAlerting: false  # GKE: managed control plane
+    kubeSchedulerRecording: false
+    kubeStateMetrics: true
+    network: true
+    node: true
+    nodeExporterAlerting: true
+    nodeExporterRecording: true
+    prometheus: true
+    prometheusOperator: true

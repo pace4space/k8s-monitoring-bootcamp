@@ -1,0 +1,116 @@
+# demo-crm-servicemonitor.yaml
+#
+# ServiceMonitor CRD — instructs the Prometheus Operator to add demo-crm to its scrape targets.
+#
+# How this works:
+#   1. You apply this file (kubectl apply -f demo-crm-servicemonitor.yaml)
+#   2. The Prometheus Operator detects the new CRD via its informer
+#   3. The Operator generates a scrape_config entry and reloads Prometheus (no restart needed)
+#   4. Prometheus starts scraping demo-crm pods every 30 seconds
+#   5. Metrics appear in Prometheus UI within 30–60 seconds
+#
+# PREREQUISITE: demo-crm must expose a /metrics endpoint returning Prometheus text format.
+#   The application needs the 'prom-client' npm package installed and a metrics route added.
+#   See Phase 3, Step 2 of 02-task-workplan.md for the implementation guide.
+#
+# Verify this is working:
+#   Prometheus UI → Status → Targets → look for "demo-crm" job
+#   kubectl get servicemonitor -n monitoring
+
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: demo-crm
+  # The ServiceMonitor lives in the 'monitoring' namespace (where Prometheus runs).
+  # The Prometheus CR's serviceMonitorNamespaceSelector: {} means it watches ALL namespaces,
+  # so this will be picked up even though it's not in the 'default' namespace.
+  namespace: monitoring
+  labels:
+    # This label must match the Prometheus CR's serviceMonitorSelector.
+    # Since kube-prometheus-stack-values.yaml sets serviceMonitorSelector: {}
+    # (match everything), ANY label works. But being explicit helps with debugging.
+    release: kube-prometheus-stack
+
+spec:
+  # ── Namespace selector ────────────────────────────────────────────────────
+  # Which namespaces to look for Services in.
+  # Without this, the ServiceMonitor only looks in its own namespace ('monitoring').
+  # demo-crm's Service is in 'default' — so we must specify it here.
+  #
+  # GOTCHA: This is the #1 most common ServiceMonitor misconfiguration.
+  # If your target doesn't appear in Prometheus, check this field first.
+  namespaceSelector:
+    matchNames:
+      - default
+      # If demo-crm is deployed in a dedicated namespace (e.g., 'demo-crm'), add it:
+      # - demo-crm
+
+  # ── Service selector ──────────────────────────────────────────────────────
+  # Which Services to target, matched by label.
+  # Find the labels on demo-crm's Service:
+  #   kubectl get svc -n default --show-labels | grep demo-crm
+  #
+  # The Helm chart sets app.kubernetes.io/name from Chart.yaml 'name' field.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo-crm
+      # You can add more labels to narrow the match if there are multiple CRM services.
+      # app.kubernetes.io/component: api
+
+  # ── Scrape endpoints ──────────────────────────────────────────────────────
+  # Each entry in this list is a scrape configuration for one port on the matched Services.
+  endpoints:
+    - # Port name — must match a named port in the Service spec.
+      # Check with: kubectl get svc <demo-crm-service> -n default -o yaml | grep -A5 'ports:'
+      # The Helm chart names the port 'http' (targetPort: 3000).
+      # Using the name (not the number) makes this config resilient to port number changes.
+      port: http
+
+      # Path where Prometheus will GET metrics.
+      # prom-client default is /metrics. Some apps use /actuator/prometheus (Spring Boot).
+      path: /metrics
+
+      # How often Prometheus scrapes this endpoint.
+      # 30s is the lab default. Production services often use 15s for faster alerting,
+      # or 60s to reduce load on high-cardinality exporters.
+      interval: 30s
+
+      # How long Prometheus waits before declaring a scrape failed.
+      # Must be less than interval. Default is 10s.
+      scrapeTimeout: 10s
+
+      # ── Relabeling ──────────────────────────────────────────────────────
+      # relabelings run BEFORE the scrape (on the target metadata).
+      # metricRelabelings run AFTER the scrape (on individual metrics).
+      #
+      # This example adds a static 'app' label to all demo-crm metrics,
+      # making it easy to query by app name across all jobs.
+      relabelings:
+        - targetLabel: app
+          replacement: demo-crm
+
+      # metricRelabelings example: drop high-cardinality metrics you don't need.
+      # Uncomment to drop Go runtime metrics (they're noisy and rarely used for app monitoring):
+      # metricRelabelings:
+      #   - sourceLabels: [__name__]
+      #     regex: 'go_.*'
+      #     action: drop
+
+# ─── Selector Resolution Chain (Teaching Note) ────────────────────────────────
+#
+# Understanding how Prometheus finds the actual pod to scrape:
+#
+# Step 1: ServiceMonitor.spec.selector matches Services by label
+#         → finds: demo-crm-service (in 'default' namespace)
+#
+# Step 2: Service.spec.selector matches Pods by label
+#         → finds: demo-crm-7d9f5-abc, demo-crm-7d9f5-def (all replicas)
+#
+# Step 3: Service Endpoints object lists the pod IPs and ports
+#         → Prometheus gets: 10.48.0.5:3000, 10.48.0.7:3000
+#
+# Step 4: Prometheus adds labels to each scraped metric:
+#         job="demo-crm", instance="10.48.0.5:3000", namespace="default", pod="demo-crm-7d9f5-abc"
+#
+# Result: You can filter by any of these labels in PromQL:
+#   rate(http_requests_total{job="demo-crm", pod="demo-crm-7d9f5-abc"}[5m])

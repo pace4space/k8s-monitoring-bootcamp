@@ -1,0 +1,68 @@
+# juice-shop-values.yaml
+#
+# Helm values for OWASP Juice Shop
+# Chart: securecodebox/juice-shop (https://charts.securecodebox.io)
+#
+# Install:
+#   helm repo add securecodebox https://charts.securecodebox.io
+#   helm repo update
+#   helm install juice-shop securecodebox/juice-shop \
+#     -n default -f juice-shop-values.yaml
+#
+# Upgrade:
+#   helm upgrade juice-shop securecodebox/juice-shop \
+#     -n default -f juice-shop-values.yaml
+
+replicaCount: 1
+
+# Image: docker.io/bkimminich/juice-shop (latest stable = appVersion v19.2.1)
+image:
+  repository: docker.io/bkimminich/juice-shop
+  tag: null                  # defaults to the chart's appVersion (v19.2.1)
+  pullPolicy: IfNotPresent
+
+# Expose juice-shop via nginx-ingress (reuses the controller from the EFK module).
+# DNS requirement: juiceshop.ic4ec2.hopto.org must resolve to the GCP load balancer IP.
+#
+# If you can't add the subdomain to noip.com, use port-forward as fallback:
+#   kubectl port-forward svc/juice-shop 3001:3000 -n default
+#
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations:
+    # Juice Shop can accept large file uploads (it's a security training app)
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+  hosts:
+  - host: juiceshop.ic4ec2.hopto.org
+    paths:
+    - path: /
+      pathType: Prefix
+  # Uncomment to add TLS (cert-manager must be installed):
+  # tls:
+  # - hosts:
+  #   - juiceshop.ic4ec2.hopto.org
+  #   secretName: juiceshop-tls
+
+service:
+  type: ClusterIP
+  port: 3000                 # juice-shop listens on port 3000 (named port: http)
+
+# Resource limits — juice-shop is a Node.js app that can be memory-hungry under load
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# Labels added to the Deployment, Service, and Pods.
+# The ServiceMonitor selects by app.kubernetes.io/name=juice-shop (set by the chart template).
+# These labels are supplementary — do not add app.kubernetes.io/name here (it would conflict).
+labels:
+  environment: monitoring-lab
+
+# Add annotations to expose Prometheus scraping via pod annotations.
+# Note: The ServiceMonitor approach is preferred over pod annotations for Prometheus Operator.
+annotations: {}
